@@ -9,7 +9,7 @@ namespace Leviathan.Server.Platform.Projects;
 
 public sealed record HeliosAuthorRequest(string Model, string Root, string[] Documents,
     string Requirements, JsonElement[] Input, Dictionary<string, string>? DocumentHashes = null, string[]? ReferenceIds = null,
-    string Agent = "codex", string? PairingToken = null);
+    string Agent = "codex", string? PairingToken = null, string ApplyMode = "review", int BudgetMinutes = 20);
 public sealed record HeliosAuthorModel(string Id, string Label);
 public sealed record HeliosAuthorProvider(string Id, string Label, string CredentialVariable, HeliosAuthorModel[] Models);
 

@@ -28,6 +28,7 @@ public sealed class DesktopAuthorConnections
 
     internal Pairing? Resolve(string token) => pairings.TryGetValue(Hash(token), out var pairing) && pairing.Expires > DateTimeOffset.UtcNow ? pairing : null;
     public DateTimeOffset? Expires(string token) => Resolve(token)?.Expires;
+    public DateTimeOffset? LastSeen(string token, string owner) => Resolve(token) is { } pairing && pairing.Owner == owner ? pairing.LastSeen : null;
     public bool Revoke(string token, string owner)
     {
         var key = Hash(token);
@@ -35,18 +36,21 @@ public sealed class DesktopAuthorConnections
         pairing.Active?.Cancel(); return true;
     }
 
-    public async Task Run(string token, string owner, string client, string instructions, string input, JsonElement[] tools, IAuthorAgentChannel channel, CancellationToken ct)
+    public async Task Run(string token, string owner, string client, string instructions, string input, JsonElement[] tools, IAuthorAgentChannel channel, CancellationToken ct, JsonElement? taskContext = null)
     {
         var pairing = Resolve(token);
         if (pairing is null || pairing.Owner != owner || pairing.Client != client) throw new LocalAiException("Desktop connection expired or belongs to another session. Connect this client again.");
-        var task = new Candidate(instructions, input, tools, channel, ct);
-        if (Interlocked.CompareExchange(ref pairing.Active, task, null) is not null) throw new LocalAiException("This desktop connection already has an active task.");
+        var task = new Candidate(instructions, input, tools, channel, ct, taskContext);
+        if (Interlocked.CompareExchange(ref pairing.Active, task, null) is not null) { task.Close(); throw new LocalAiException("This desktop connection already has an active task."); }
         try {
             await channel.Event(new { type = "activity", text = $"Waiting for {Label(client)}. Use the Helios MCP tools in your native chat." }, ct);
             var summary = await task.Completion.Task.WaitAsync(ct);
             ct.ThrowIfCancellationRequested();
             await channel.Event(new { type = "complete", text = summary }, ct);
+            pairing.LastOutcome = "Completed";
         }
+        catch (OperationCanceledException) { pairing.LastOutcome = "Cancelled"; throw; }
+        catch { pairing.LastOutcome = "Failed"; throw; }
         finally { Interlocked.CompareExchange(ref pairing.Active, null, task); task.Close(); }
     }
 
@@ -56,9 +60,15 @@ public sealed class DesktopAuthorConnections
         public string Client { get; } = client;
         public DateTimeOffset Expires { get; } = DateTimeOffset.UtcNow.AddHours(8);
         public Candidate? Active;
+        public volatile string? LastOutcome;
+        private long lastSeenTicks;
+        public DateTimeOffset? LastSeen {
+            get { var ticks = Interlocked.Read(ref lastSeenTicks); return ticks == 0 ? null : new DateTimeOffset(ticks, TimeSpan.Zero); }
+        }
+        public void Seen() => Interlocked.Exchange(ref lastSeenTicks, DateTimeOffset.UtcNow.UtcTicks);
     }
 
-    internal sealed class Candidate(string instructions, string input, JsonElement[] schemas, IAuthorAgentChannel channel, CancellationToken ct)
+    internal sealed class Candidate(string instructions, string input, JsonElement[] schemas, IAuthorAgentChannel channel, CancellationToken ct, JsonElement? taskContext = null)
     {
         public TaskCompletionSource<string> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly CancellationTokenSource lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -75,8 +85,12 @@ public sealed class DesktopAuthorConnections
             try {
                 await gate.WaitAsync(token); acquired = true;
                 if (Volatile.Read(ref closed) != 0 || Completion.Task.IsCompleted) return Result(false, "This candidate task has ended. Start a new task in Helios.");
-                if (name == "task_context") return Result(true, new { instructions, conversation = input,
-                    workflow = "Use candidate tools, build successfully, then call finish_task. The Helios host owns application and checkpoints." });
+                if (name == "task_context") {
+                    var context = taskContext?.Deserialize<Dictionary<string, object?>>() ?? [];
+                    context["instructions"] = instructions; context["conversation"] = input;
+                    context["workflow"] = "Use candidate tools, build successfully, then call finish_task. The Helios host owns application and checkpoints.";
+                    return Result(true, context);
+                }
                 if (name == "finish_task") {
                     if (!built) return Result(false, "Build the current candidate successfully before finishing this task.");
                     if (!arguments.TryGetProperty("summary", out var summary) || summary.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(summary.GetString()) || summary.GetString()!.Length > 16000)
@@ -117,7 +131,9 @@ public sealed class DesktopAuthorConnections
                 var http = context.Services!.GetRequiredService<IHttpContextAccessor>().HttpContext;
                 var pairing = http?.Items[typeof(Pairing)] as Pairing;
                 var task = pairing?.Active;
-                if (task is null) return Result(false, "No active Helios candidate. Start a desktop task in the Helios AI Author panel.");
+                if (task is null) return Result(false, pairing?.LastOutcome is { } outcome
+                    ? $"The last Helios task ended: {outcome}. Start a new task in the Helios AI Author panel."
+                    : "No active Helios candidate. Start a desktop task in the Helios AI Author panel.");
                 var parameters = context.Params!;
                 return await task.Invoke(parameters.Name, JsonSerializer.SerializeToElement(parameters.Arguments ?? new Dictionary<string, JsonElement>()), ct);
             });
@@ -135,6 +151,7 @@ public sealed class DesktopAuthorConnections
                 if (!local.IsLocal(http) || pairing is null || (origin.Length > 0 && (!Uri.TryCreate(origin, UriKind.Absolute, out var uri) || !uri.IsLoopback))) {
                     http.Response.StatusCode = 401; return;
                 }
+                pairing.Seen();
                 http.Items[typeof(Pairing)] = pairing;
             }
             await next(http);

@@ -85,6 +85,10 @@ public static class LocalAuthorEndpoints
                     message = "Pairing ready. Add this MCP configuration in your native client. Account and model selection stay there. Access is limited to an active Helios task; pairing expires in eight hours." });
             } catch (LocalAiException ex) { return Results.Json(new { error = "author_pairing_failed", message = ex.Message }, statusCode: 503); }
         }).AddEndpointFilter<LeviathanCsrfFilter>();
+        group.MapPost("/pairing-status", async (DesktopUnpairRequest request, HttpContext http, HeliosLocalAi local, LeviathanDbContext db, DesktopAuthorConnections connections, CancellationToken ct) => {
+            var actor = await Actor(http, local, db, ct); if (actor is null) return Results.Forbid();
+            return Results.Ok(new { lastSeen = connections.LastSeen(request.Token ?? "", actor.UserId.Value) });
+        }).AddEndpointFilter<LeviathanCsrfFilter>();
         group.MapPost("/unpair", async (DesktopUnpairRequest request, HttpContext http, HeliosLocalAi local, LeviathanDbContext db, DesktopAuthorConnections connections, CancellationToken ct) => {
             var actor = await Actor(http, local, db, ct); if (actor is null) return Results.Forbid();
             connections.Revoke(request.Token ?? "", actor.UserId.Value); return Results.NoContent();
@@ -130,8 +134,20 @@ public static class LocalAuthorEndpoints
                 var instructions = HeliosAuthorEndpoints.Instructions + "\nWorkspace context:\n" + context;
                 if (request.Agent == "codex")
                     await agent.Run(local.Read().CodexExecutable, request.Model, instructions, JsonSerializer.Serialize(request.Input), HeliosAuthorEndpoints.AuthorTools(), channel, lifetime.Token);
-                else
-                    await desktop.Run(request.PairingToken ?? "", actor.UserId.Value, request.Agent, instructions, JsonSerializer.Serialize(request.Input), HeliosAuthorEndpoints.AuthorTools(), channel, lifetime.Token);
+                else {
+                    if (request.ApplyMode is not ("auto" or "review") || request.BudgetMinutes is < 1 or > 60)
+                        throw new LocalAiException("Invalid desktop task application mode or time budget.");
+                    lifetime.CancelAfter(TimeSpan.FromMinutes(request.BudgetMinutes));
+                    var last = request.Input.LastOrDefault();
+                    var task = last.ValueKind == JsonValueKind.Object && last.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String ? content.GetString() ?? "" : "";
+                    var taskContext = JsonSerializer.SerializeToElement(new {
+                        task, taskSource = string.IsNullOrWhiteSpace(task) ? "native-chat" : "helios",
+                        project = new { root = request.Root, documents = request.Documents, documentHashes = request.DocumentHashes },
+                        requirements = request.Requirements, budget = new { minutes = request.BudgetMinutes },
+                        application = request.ApplyMode == "auto" ? "auto: Helios rechecks and applies a successful candidate." : "review: The user reviews the built candidate before application."
+                    });
+                    await desktop.Run(request.PairingToken ?? "", actor.UserId.Value, request.Agent, instructions, JsonSerializer.Serialize(request.Input), HeliosAuthorEndpoints.AuthorTools(), channel, lifetime.Token, taskContext);
+                }
             }
             catch (Exception ex) when (ex is not OutOfMemoryException)
             {

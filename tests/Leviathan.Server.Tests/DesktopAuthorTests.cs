@@ -18,6 +18,48 @@ public sealed class DesktopAuthorTests
         }
     }
     [Fact]
+    public void Presence_is_owner_bound_and_only_authenticated_native_activity_marks_it_seen()
+    {
+        var connections = new DesktopAuthorConnections();
+        var token = connections.Pair("owner", "claude-code");
+        Assert.Null(connections.LastSeen(token, "owner"));
+        connections.Resolve(token)!.Seen();
+        Assert.NotNull(connections.LastSeen(token, "owner"));
+        Assert.Null(connections.LastSeen(token, "other"));
+        connections.Revoke(token, "owner");
+        Assert.Null(connections.LastSeen(token, "owner"));
+    }
+
+    [Fact]
+    public async Task Native_context_preserves_the_task_origin_and_host_application_policy()
+    {
+        var ct = TestContext.Current.CancellationToken;
+        var context = JsonSerializer.SerializeToElement(new { task = "", taskSource = "native-chat", project = new { root = "part.firmament" }, application = "review", budget = new { minutes = 20 } });
+        var candidate = new DesktopAuthorConnections.Candidate("Keep intent", "[]", HeliosAuthorEndpoints.Tools, new Channel(), ct, context);
+        try {
+            var response = await candidate.Invoke("task_context", JsonSerializer.SerializeToElement(new { }), ct);
+            var result = JsonDocument.Parse(((ModelContextProtocol.Protocol.TextContentBlock)response.Content[0]).Text!).RootElement.GetProperty("result");
+            Assert.Equal("native-chat", result.GetProperty("taskSource").GetString());
+            Assert.Equal("part.firmament", result.GetProperty("project").GetProperty("root").GetString());
+            Assert.Equal("review", result.GetProperty("application").GetString());
+            Assert.Equal("Keep intent", result.GetProperty("instructions").GetString());
+        } finally { candidate.Close(); }
+    }
+
+    [Fact]
+    public async Task Cancellation_records_a_terminal_outcome_before_releasing_the_candidate()
+    {
+        var connections = new DesktopAuthorConnections();
+        var token = connections.Pair("owner", "claude-code");
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var run = connections.Run(token, "owner", "claude-code", "", "", HeliosAuthorEndpoints.Tools, new Channel(), cancellation.Token);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => run);
+        Assert.Null(connections.Resolve(token)!.Active);
+        Assert.Equal("Cancelled", connections.Resolve(token)!.LastOutcome);
+    }
+
+    [Fact]
     public async Task Pairings_are_client_and_owner_bound_reusable_and_revocable()
     {
         var connections = new DesktopAuthorConnections(); var channel = new Channel(); var ct = TestContext.Current.CancellationToken;
