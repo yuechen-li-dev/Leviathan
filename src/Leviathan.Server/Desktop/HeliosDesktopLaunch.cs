@@ -146,6 +146,8 @@ public sealed class HeliosDesktopLaunch : IDisposable
         // files from the packaged wwwroot (never the host's executable directory).
         types.Mappings[".pdb"] = "application/octet-stream";
         types.Mappings[".wgsl"] = "text/plain";
+        types.Mappings[".glb"] = "model/gltf-binary";
+        types.Mappings[".gltf"] = "model/gltf+json";
         app.UseDefaultFiles();
         app.UseStaticFiles(new StaticFileOptions { ContentTypeProvider = types });
         // Missing API/runtime assets must remain 404s instead of being replaced by SPA HTML.
