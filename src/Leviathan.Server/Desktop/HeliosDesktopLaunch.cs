@@ -112,7 +112,10 @@ public sealed class HeliosDesktopLaunch : IDisposable
 
     public void Map(WebApplication app)
     {
-        app.MapGet("/__helios/status", () => Results.Ok(new { mode = "desktop", address = Address }));
+        var exchange = new DesktopExchange();
+        app.Lifetime.ApplicationStopped.Register(exchange.Dispose);
+        exchange.Map(app);
+        app.MapGet("/__helios/status", () => Results.Ok(new { mode = "desktop", address = Address, connectors = exchange.Providers }));
         app.MapGet("/__helios/start", (HttpContext http) => {
             http.Response.Headers.CacheControl = "no-store";
             http.Response.Headers.ContentSecurityPolicy = "default-src 'none'; script-src 'unsafe-inline'; connect-src 'self'; style-src 'unsafe-inline'; frame-ancestors 'none'";
